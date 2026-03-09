@@ -949,28 +949,123 @@ policies:
 
 ---
 
-## Part 5: Open Questions
+## Part 5: Industry Landscape & Standards Alignment
 
-1. **Agent identity standard**: Should we align with the emerging NIST AI Agent Standards Initiative or the OpenID Foundation's "Identity Management for Agentic AI" draft? Both are in early stages.
+### 5.1 Competing IETF Drafts for Agent Auth
 
-2. **Delegation chain size**: JWT tokens with deep delegation chains get large. Should we use a reference token pattern (opaque token + introspection endpoint) for chains > N hops?
+As of March 2026, there are **5+ competing IETF Internet-Drafts** addressing AI agent authorization. Our design should be aware of and compatible with these:
 
-3. **WASM tooling ecosystem**: What interface standard should WASM MCP tools implement? The MCP spec doesn't define a WASM binding yet.
+| Draft | Focus | Relevance to agentgateway |
+|-------|-------|--------------------------|
+| **`draft-rosenberg-oauth-aauth-01`** (AAuth) | OAuth 2.1 extension for agents that collect PII via voice/text and exchange for scoped tokens. Includes hallucination protection. | Direct inspiration for our token exchange design. The "AAuth" name comes from this draft. |
+| **`draft-oauth-ai-agents-on-behalf-of-user-02`** | Introduces `requested_actor` and `actor_token` for delegated agent access with explicit user consent and auditable delegation chains. | Aligns with our delegation chain model. Consider adopting `actor_token` parameter in token exchange. |
+| **`draft-klrc-aiagent-auth-00`** | Agents pause and request step-up authorization (via CIBA) before sensitive actions. | Relevant for high-trust tool calls. Gateway could intercept and trigger step-up auth. |
+| **`draft-song-oauth-ai-agent-authorization-00`** | Authorization on target resources for AI agents. | Complements our RBAC model. |
+| **`draft-jia-oauth-scope-aggregation-00`** | Scope aggregation for multi-step workflows. Addresses gap that MCP doesn't advertise per-tool scopes. | Critical gap — our design should support per-tool scope declaration in MCP backends. |
 
-4. **Cache consistency**: With multiple edge nodes, cache invalidation notifications may arrive at different times. Is eventual consistency acceptable for tool catalogs?
+**Recommendation**: Don't pick a single draft winner. Design the agent identity model to be **transport-agnostic** — support JWT custom claims, `actor_token` parameters, and SPIFFE SVIDs as interchangeable identity sources. The CEL policy engine already gives us this flexibility.
 
-5. **Trust level semantics**: Is a linear degradation model (subtract N per hop) sufficient, or do we need configurable trust functions (exponential, step-function, custom CEL)?
+### 5.2 SPIFFE as Agent Workload Identity
 
-6. **Backward compatibility**: How do we handle agents that don't support the agent identity token? Fall back to user JWT with `trust_level=100`?
+SPIFFE (Secure Production Identity Framework for Everyone) is emerging as the **de facto standard for agent workload identity** in Kubernetes environments:
+
+- **HashiCorp Vault 1.21 Enterprise** added native SPIFFE authentication
+- **Red Hat's Kagenti** project deploys SPIFFE-identified AI agents on Kubernetes with automatic SVID rotation
+- **NIST** is explicitly evaluating SPIFFE/SPIRE for agent identity
+- **Solo.io's Agent Gateway** (our closest open-source competitor) already integrates SPIFFE
+
+The 2026 mantra: **"An Agent should never possess a credential at rest."** SPIFFE SVIDs (X.509 certificates) are short-lived and automatically rotated, solving this.
+
+**Impact on our design**: Phase 6 (Agent mTLS) should be elevated to Phase 2 or 3 priority, with SPIFFE URI extraction as the default identity model for Kubernetes deployments. The `AgentIdentity.agent_id` field should support `spiffe://trust-domain/agent/<agent-type>/<instance-id>` URIs natively.
+
+### 5.3 MCP Auth Spec Evolution
+
+The MCP authorization spec has evolved significantly:
+
+- MCP servers are now **OAuth Resource Servers** implementing **RFC 9728** (Protected Resource Metadata) — agentgateway already implements this in `mcp/auth.rs`
+- **Client ID Metadata Documents** (`draft-ietf-oauth-client-id-metadata-document-00`) replacing Dynamic Client Registration — our Keycloak client_registration proxy may need updating
+- **Client credentials grant was removed** from the core spec and is being reintroduced via extension — this impacts server-to-server (agent-to-agent) auth
+- **Resource Indicators** (June 2025 update) prevent token scope-creep — our token exchange design already handles this via `target_audience`
+
+### 5.4 Competitive Landscape
+
+| Gateway | Auth Differentiator | Edge Support | vs. agentgateway |
+|---------|-------------------|--------------|------------------|
+| **Kong AI Gateway** | Full MCP spec OAuth 2.1 (v3.12), OIDC, mTLS | Kong global infra | Enterprise leader; we're more agent-native |
+| **Solo.io Agent Gateway** | A2A + MCP, SPIFFE integration | Kubernetes-native | Closest competitor; we need SPIFFE parity |
+| **Cloudflare Workers** | Built-in OAuth 2.1, Durable Objects for stateful MCP | Global edge network | Leader in edge MCP; our WASM story competes |
+| **Fastly Compute** | Wasm-based MCP servers, near-zero cold starts | Global PoPs | Performance-focused edge; validates our WASM approach |
+| **TrueFoundry** | Federated SSO (Okta, Azure AD), OAuth 2.0 | Multi-region failover | Enterprise IAM focus; Gartner-recognized |
+| **Docker MCP Gateway** | Docker Compose-based policy | Local/self-hosted | Developer experience; different market |
+
+**Key takeaways for agentgateway**:
+1. **SPIFFE support is table stakes** — Solo.io already has it, NIST recommends it
+2. **Edge MCP is Cloudflare's game to lose** — but their approach is platform-locked. Our advantage is being platform-agnostic (deploy anywhere)
+3. **Per-tool scope declaration** is a gap in the MCP spec that gateways can fill — `draft-jia-oauth-scope-aggregation` validates our RBAC approach
+4. **MCP + A2A are complementary** — we already support both. The trust/auth gap between them is exactly where our AAuth proposal fits.
+
+### 5.5 Cloudflare's "Code Mode" Innovation
+
+Cloudflare introduced "Code Mode" for MCP which reduces tool token overhead by 99.9% — instead of defining hundreds of tools, a single `search()` + `execute()` pattern covers entire APIs in ~1,000 tokens. This is relevant for our edge story:
+
+- **Implication**: At the edge, tool catalogs should be compressible. Our catalog caching should support both full tool lists and a "code mode" summary format.
+- **Opportunity**: agentgateway could offer a similar optimization — a `tools/search` meta-tool that dynamically returns relevant tool subsets based on the agent's query, reducing context window consumption for LLMs.
+
+---
+
+## Part 6: Open Questions
+
+1. **Which IETF draft to prioritize?** `draft-rosenberg-oauth-aauth-01` (AAuth) is the most complete, but `draft-oauth-ai-agents-on-behalf-of-user-02` has better delegation semantics. **Recommendation**: Support both via the extensible CEL/JWT model.
+
+2. **SPIFFE priority**: Should SPIFFE support be Phase 2 (given competitive pressure from Solo.io) or Phase 6 (original plan)? **Recommendation**: Elevate to Phase 2-3.
+
+3. **Delegation chain size**: JWT tokens with deep delegation chains get large. Should we use a reference token pattern (opaque token + introspection endpoint) for chains > N hops?
+
+4. **WASM tooling ecosystem**: Cloudflare uses their own Workers SDK. Fastly uses standard WASM. Should we adopt the Component Model (WASI P2) for maximum portability?
+
+5. **Cache consistency**: With multiple edge nodes, cache invalidation notifications may arrive at different times. Is eventual consistency acceptable for tool catalogs? Cloudflare uses Durable Objects for consistency — we could use the XDS push mechanism.
+
+6. **Trust level semantics**: Is a linear degradation model (subtract N per hop) sufficient, or do we need configurable trust functions (exponential, step-function, custom CEL)?
+
+7. **Backward compatibility**: How do we handle agents that don't support the agent identity token? Fall back to user JWT with `trust_level=100`?
+
+8. **Code Mode equivalent**: Should agentgateway implement a tool search/filter meta-tool to reduce LLM context overhead, similar to Cloudflare's Code Mode?
+
+9. **Per-tool scope advertisement**: The MCP spec doesn't include per-tool scope metadata. Should we extend tool definitions with required scopes (aligning with `draft-jia-oauth-scope-aggregation`)?
 
 ---
 
 ## References
 
+### Standards & Specifications
 - [RFC 8693 — OAuth 2.0 Token Exchange](https://datatracker.ietf.org/doc/html/rfc8693)
 - [RFC 9068 — JWT Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068)
-- [MCP Specification — Authorization](https://spec.modelcontextprotocol.io/specification/2025-06-18/basic/authorization/)
+- [RFC 9728 — OAuth Protected Resource Metadata](https://datatracker.ietf.org/doc/html/rfc9728)
+- [MCP Specification — Authorization (Draft)](https://modelcontextprotocol.io/specification/draft/basic/authorization)
+- [MCP Specification — 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25)
+- [OAuth 2.1 Draft (draft-ietf-oauth-v2-1-15)](https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/)
+
+### IETF Agent Auth Drafts
+- [draft-rosenberg-oauth-aauth-01 (AAuth)](https://datatracker.ietf.org/doc/draft-rosenberg-oauth-aauth/)
+- [draft-oauth-ai-agents-on-behalf-of-user-02](https://datatracker.ietf.org/doc/draft-oauth-ai-agents-on-behalf-of-user/)
+- [draft-jia-oauth-scope-aggregation-00](https://datatracker.ietf.org/doc/draft-jia-oauth-scope-aggregation/)
+- [draft-ietf-oauth-client-id-metadata-document-00](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/)
+
+### Industry & Research
 - [SPIFFE — Secure Production Identity Framework](https://spiffe.io/)
 - [NIST AI Agent Standards Initiative](https://www.nist.gov/caisi/ai-agent-standards-initiative)
-- [OpenID Foundation — Identity Management for Agentic AI](https://openid.net/wp-content/uploads/2025/10/Identity-Management-for-Agentic-AI.pdf)
+- [NIST Concept Paper — Agent Identity & Authorization (PDF)](https://www.nccoe.nist.gov/sites/default/files/2026-02/accelerating-the-adoption-of-software-and-ai-agent-identity-and-authorization-concept-paper.pdf)
+- [OpenID Foundation — Identity Management for Agentic AI (PDF)](https://openid.net/wp-content/uploads/2025/10/Identity-Management-for-Agentic-AI.pdf)
+- [HashiCorp — SPIFFE for Agentic AI](https://www.hashicorp.com/en/blog/spiffe-securing-the-identity-of-agentic-ai-and-non-human-actors)
+- [Solo.io — Can SPIFFE Work for Agent IAM?](https://www.solo.io/blog/agent-identity-and-access-management---can-spiffe-work)
+- [Red Hat — Zero Trust AI Agents with Kagenti](https://next.redhat.com/2026/03/05/zero-trust-ai-agents-on-kubernetes-what-i-learned-deploying-multi-agent-systems-on-kagenti/)
+
+### Competitive Intelligence
+- [Cloudflare — Remote MCP Servers](https://blog.cloudflare.com/remote-model-context-protocol-servers-mcp/)
+- [Cloudflare — Code Mode MCP](https://blog.cloudflare.com/code-mode-mcp/)
+- [Fastly — AI Agents on Compute](https://www.fastly.com/blog/ai-agents-fastly-compute-how-it-works-what-makes-it-secure)
+- [Kong Enterprise MCP Gateway](https://konghq.com/blog/product-releases/enterprise-mcp-gateway)
+- [Auth0 — MCP Spec Updates](https://auth0.com/blog/mcp-specs-update-all-about-auth/)
+
+### agentgateway Issues
 - [agentgateway issue #404 — MCP resource multiplexing](https://github.com/agentgateway/agentgateway/issues/404)
